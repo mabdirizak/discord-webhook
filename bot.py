@@ -25,6 +25,8 @@ CHANNELS = [
 
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK"]
 STATE_FILE = "seen.json"
+MAX_PER_CHANNEL_PER_RUN = 2
+MIN_TEXT_LENGTH = 35
 
 
 def load_state():
@@ -39,6 +41,15 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
+def clean_paragraph(text, limit=600):
+    # Clean up messy spacing while keeping it readable as a single neat paragraph
+    compact = re.sub(r"\s+", " ", text).strip()
+    if len(compact) <= limit:
+        return compact
+    cut = compact[:limit].rsplit(" ", 1)[0]
+    return f"{cut}..."
+
+
 def fetch_channel(channel):
     url = f"https://t.me/s/{channel}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -51,13 +62,12 @@ def fetch_channel(channel):
         if not msg or not msg.get("data-post"):
             continue
 
-        post_key = msg["data-post"]  # e.g. "ClashReport/12345"
+        post_key = msg["data-post"]
         msg_id = int(post_key.split("/")[-1])
 
         text_el = msg.select_one(".tgme_widget_message_text")
-        text = text_el.get_text("\n", strip=True) if text_el else ""
+        raw_text = text_el.get_text(" ", strip=True) if text_el else ""
 
-        # Extract images from background-image style
         images = []
         for photo in msg.select(".tgme_widget_message_photo_wrap"):
             style = photo.get("style", "")
@@ -65,7 +75,6 @@ def fetch_channel(channel):
             if match:
                 images.append(match.group(1))
 
-        # Extract video file URLs if present in web preview
         videos = []
         for vid in msg.select("video"):
             src = vid.get("src")
@@ -75,7 +84,7 @@ def fetch_channel(channel):
         posts.append({
             "id": msg_id,
             "link": f"https://t.me/{post_key}",
-            "text": text,
+            "text": raw_text,
             "images": images,
             "videos": videos,
         })
@@ -83,17 +92,34 @@ def fetch_channel(channel):
     return sorted(posts, key=lambda x: x["id"])
 
 
-def send_to_discord(channel, post):
-    content_parts = [f"**@{channel}** — <{post['link']}>"]
-    if post["text"]:
-        content_parts.append(post["text"][:1700])
-    for v in post["videos"]:
-        content_parts.append(f"Video: {v}")
+def is_worth_sending(post):
+    stripped = re.sub(r"https?://\S+", "", post["text"]).strip()
+    if len(stripped) < MIN_TEXT_LENGTH and not post["image"] and not post["videos"]:
+        return False
+    if len(stripped) < 20 and (post["images"] or post["videos"]):
+        return False
+    return True
 
+
+def send_to_discord(channel, post):
+    paragraph = clean_paragraph(post["text"])
+    has_media = bool(post["images"] or post["videos"])
+
+    lines = [f"**@{channel}** • [Source](<{post['link']}>)"]
+    if paragraph:
+        lines.append(paragraph)
+
+    if has_media:
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        # Videos go in content so Discord renders their native video player
+        for v in post["videos"]:
+            lines.append(v)
+
+    # Images go in embeds (up to 4) so Discord renders them cleanly below the separator
     embeds = [{"image": {"url": img}} for img in post["images"][:4]]
 
     payload = {
-        "content": "\n".join(content_parts),
+        "content": "\n".join(lines),
         "embeds": embeds,
     }
 
@@ -103,7 +129,7 @@ def send_to_discord(channel, post):
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
     )
     urllib.request.urlopen(req, timeout=15)
-    time.sleep(2.2)  # Stay safely under Discord rate limits
+    time.sleep(2.2)
 
 
 def main():
@@ -118,17 +144,21 @@ def main():
 
             last_seen = state.get(channel, 0)
 
-            # On the very first run, only send the latest 2 posts per channel so Discord isn't flooded
             if first_run:
-                new_posts = posts[-2:]
+                candidates = posts[-2:]
             else:
-                new_posts = [p for p in posts if p["id"] > last_seen]
+                candidates = [p for p in posts if p["id"] > last_seen]
 
-            for post in new_posts:
+            if not candidates:
+                continue
+
+            newest_id = max(p["id"] for p in candidates)
+            filtered = [p for p in candidates if is_worth_sending(p)]
+
+            for post in filtered[-MAX_PER_CHANNEL_PER_RUN:]:
                 send_to_discord(channel, post)
-                last_seen = max(last_seen, post["id"])
 
-            state[channel] = last_seen
+            state[channel] = max(last_seen, newest_id)
         except Exception as e:
             print(f"Error on {channel}: {e}")
 
