@@ -25,6 +25,7 @@ CHANNELS = [
 
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK"]
 STATE_FILE = "seen.json"
+BLANK_GAP = "\n\u00a0\n\u00a0\n"  # Forces 2 visible blank lines after each post
 
 
 def load_state():
@@ -39,8 +40,7 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
-def clean_paragraph(text, limit=1650):
-    # Clean up messy line breaks into a neat paragraph while keeping full details
+def clean_paragraph(text, limit=1550):
     compact = re.sub(r"\s+", " ", text).strip()
     if len(compact) <= limit:
         return compact
@@ -103,10 +103,11 @@ def send_to_discord(channel, post):
         for v in post["videos"]:
             lines.append(v)
 
+    body = "\n".join(lines) + BLANK_GAP
     embeds = [{"image": {"url": img}} for img in post["images"][:4]]
 
     payload = {
-        "content": "\n".join(lines)[:2000],
+        "content": body[:2000],
         "embeds": embeds,
     }
 
