@@ -2,9 +2,15 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+
 from bs4 import BeautifulSoup
 
+# ----------------------------------------------------------------------------
+# CONFIG
+# ----------------------------------------------------------------------------
 CHANNELS = [
     "ClashReport",
     "me_observer_TG",
@@ -25,34 +31,92 @@ CHANNELS = [
 
 WEBHOOK_URL = os.environ["DISCORD_WEBHOOK"]
 STATE_FILE = "seen.json"
-BLANK_GAP = "\n\u00a0\n\u00a0\n"  # Forces 2 visible blank lines after each post
+
+FIRST_RUN_POSTS = 2      # posts sent per channel the first time it is seen
+MAX_NEW_PER_RUN = 10     # safety cap per channel per run (newest are kept)
+MAX_TEXT = 3500          # Discord embed description limit is 4096
+SEND_DELAY = 1.5         # seconds between Discord messages
+
+# One colour per channel so you can tell sources apart at a glance
+PALETTE = [
+    0xE74C3C, 0x3498DB, 0x2ECC71, 0xF1C40F, 0x9B59B6,
+    0xE67E22, 0x1ABC9C, 0xE91E63, 0x95A5A6, 0x5865F2,
+]
+COLORS = {ch: PALETTE[i % len(PALETTE)] for i, ch in enumerate(CHANNELS)}
+
+HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
+# ----------------------------------------------------------------------------
+# STATE
+# ----------------------------------------------------------------------------
 def load_state():
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
+        try:
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except json.JSONDecodeError:
+            return {}
     return {}
 
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+        json.dump(state, f, indent=2, sort_keys=True)
 
 
-def clean_paragraph(text, limit=1550):
-    compact = re.sub(r"\s+", " ", text).strip()
-    if len(compact) <= limit:
-        return compact
-    cut = compact[:limit].rsplit(" ", 1)[0]
-    return f"{cut}..."
+# ----------------------------------------------------------------------------
+# TELEGRAM SCRAPING
+# ----------------------------------------------------------------------------
+def extract_text(text_el):
+    """Convert the Telegram HTML message into Discord-friendly markdown."""
+    if text_el is None:
+        return ""
+
+    for br in text_el.find_all("br"):
+        br.replace_with("\n")
+
+    for a in text_el.find_all("a"):
+        href = a.get("href", "")
+        label = a.get_text()
+        if href.startswith("http") and label.strip() and label.strip() != href:
+            a.replace_with(f"[{label.strip()}]({href})")
+        else:
+            a.replace_with(label)
+
+    for b in text_el.find_all(["b", "strong"]):
+        inner = b.get_text().strip()
+        if inner:
+            b.replace_with(f"**{inner}**")
+
+    for i in text_el.find_all(["i", "em"]):
+        inner = i.get_text().strip()
+        if inner:
+            i.replace_with(f"*{inner}*")
+
+    text = text_el.get_text()
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def background_url(el):
+    style = el.get("style", "")
+    m = re.search(r"url\(['\"]?(https?://[^'\")]+)['\"]?\)", style)
+    return m.group(1) if m else None
 
 
 def fetch_channel(channel):
     url = f"https://t.me/s/{channel}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    req = urllib.request.Request(url, headers=HEADERS)
     html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8")
     soup = BeautifulSoup(html, "html.parser")
+
+    # Channel display name + avatar
+    title_el = soup.select_one(".tgme_channel_info_header_title")
+    title = title_el.get_text(strip=True) if title_el else channel
+    avatar_el = soup.select_one(".tgme_header_link img, .tgme_page_photo_image img")
+    avatar = avatar_el.get("src") if avatar_el else None
 
     posts = []
     for wrap in soup.select(".tgme_widget_message_wrap"):
@@ -63,89 +127,186 @@ def fetch_channel(channel):
         post_key = msg["data-post"]
         msg_id = int(post_key.split("/")[-1])
 
-        text_el = msg.select_one(".tgme_widget_message_text")
-        raw_text = text_el.get_text(" ", strip=True) if text_el else ""
+        text = extract_text(msg.select_one(".tgme_widget_message_text"))
 
         images = []
         for photo in msg.select(".tgme_widget_message_photo_wrap"):
-            style = photo.get("style", "")
-            match = re.search(r"url\(['\"]?(https?://[^'\")]+)['\"]?\)", style)
-            if match:
-                images.append(match.group(1))
+            u = background_url(photo)
+            if u:
+                images.append(u)
+        for prev in msg.select(".link_preview_image, .link_preview_right_image"):
+            u = background_url(prev)
+            if u and not images:
+                images.append(u)
 
-        videos = []
-        for vid in msg.select("video"):
-            src = vid.get("src")
-            if src:
-                videos.append(src)
+        videos = [v["src"] for v in msg.select("video") if v.get("src")]
+
+        forwarded_el = msg.select_one(".tgme_widget_message_forwarded_from")
+        forwarded = forwarded_el.get_text(" ", strip=True) if forwarded_el else None
+
+        time_el = msg.select_one(".tgme_widget_message_date time")
+        ts = time_el.get("datetime") if time_el else None
+
+        views_el = msg.select_one(".tgme_widget_message_views")
+        views = views_el.get_text(strip=True) if views_el else None
 
         posts.append({
             "id": msg_id,
+            "channel": channel,
+            "title": title,
+            "avatar": avatar,
             "link": f"https://t.me/{post_key}",
-            "text": raw_text,
+            "text": text,
             "images": images,
             "videos": videos,
+            "forwarded": forwarded,
+            "time": ts,
+            "views": views,
         })
 
-    return sorted(posts, key=lambda x: x["id"])
+    return sorted(posts, key=lambda p: p["id"])
 
 
-def send_to_discord(channel, post):
-    paragraph = clean_paragraph(post["text"])
-    has_media = bool(post["images"] or post["videos"])
+# ----------------------------------------------------------------------------
+# DISCORD FORMATTING
+# ----------------------------------------------------------------------------
+def unix_time(iso):
+    if not iso:
+        return None
+    try:
+        return int(datetime.fromisoformat(iso).timestamp())
+    except ValueError:
+        return None
 
-    lines = [f"**@{channel}** • [Source](<{post['link']}>)"]
-    if paragraph:
-        lines.append(paragraph)
 
-    if has_media:
-        lines.append("━━━━━━━━━━━━━━━━━━━━")
-        for v in post["videos"]:
-            lines.append(v)
+def trim(text, limit):
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip() + "…"
 
-    body = "\n".join(lines) + BLANK_GAP
-    embeds = [{"image": {"url": img}} for img in post["images"][:4]]
 
-    payload = {
-        "content": body[:2000],
-        "embeds": embeds,
+def build_payload(post):
+    channel = post["channel"]
+    ts = unix_time(post["time"])
+
+    body = post["text"]
+    if not body:
+        if post["videos"]:
+            body = "🎥 *Video post*"
+        elif post["images"]:
+            body = "🖼️ *Photo post*"
+        else:
+            body = "*(no text)*"
+    body = trim(body, MAX_TEXT)
+
+    if post["forwarded"]:
+        body = f"↪️ *{post['forwarded']}*\n\n{body}"
+
+    # Footer line inside the description: local-time rendering by Discord
+    meta = []
+    if ts:
+        meta.append(f"🕒 <t:{ts}:t> · <t:{ts}:R>")
+    if post["views"]:
+        meta.append(f"👁 {post['views']}")
+    meta.append(f"[Open on Telegram ↗]({post['link']})")
+    description = f"{body}\n\n{' · '.join(meta)}"
+
+    author = {"name": f"{post['title']}  ·  @{channel}", "url": f"https://t.me/{channel}"}
+    if post["avatar"]:
+        author["icon_url"] = post["avatar"]
+
+    embed = {
+        "author": author,
+        "description": description,
+        "color": COLORS.get(channel, 0x5865F2),
+        "url": post["link"],
+        "footer": {"text": "Telegram"},
     }
+    if post["time"]:
+        embed["timestamp"] = post["time"]  # shows full date/time in your timezone
 
-    req = urllib.request.Request(
-        WEBHOOK_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-    )
-    urllib.request.urlopen(req, timeout=15)
-    time.sleep(2.2)
+    embeds = [embed]
+    if post["images"]:
+        embed["image"] = {"url": post["images"][0]}
+        # Embeds sharing the same url are merged into one gallery by Discord
+        for img in post["images"][1:4]:
+            embeds.append({"url": post["link"], "image": {"url": img}})
+
+    # Video links in content so Discord renders an inline player
+    content = "\n".join(post["videos"][:2]) if post["videos"] else ""
+
+    return {"content": content, "embeds": embeds}
 
 
+def send_to_discord(post):
+    data = json.dumps(build_payload(post)).encode("utf-8")
+    headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+
+    for attempt in range(4):
+        req = urllib.request.Request(WEBHOOK_URL, data=data, headers=headers)
+        try:
+            urllib.request.urlopen(req, timeout=15)
+            time.sleep(SEND_DELAY)
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                try:
+                    wait = float(json.loads(e.read()).get("retry_after", 5))
+                except Exception:
+                    wait = 5
+                print(f"Rate limited, waiting {wait}s")
+                time.sleep(wait + 0.5)
+                continue
+            print(f"Discord HTTP {e.code} for {post['link']}")
+            return False
+        except Exception as e:
+            print(f"Discord error for {post['link']}: {e}")
+            time.sleep(2)
+    return False
+
+
+# ----------------------------------------------------------------------------
+# MAIN
+# ----------------------------------------------------------------------------
 def main():
     state = load_state()
-    first_run = len(state) == 0
+    to_send = []
 
     for channel in CHANNELS:
         try:
             posts = fetch_channel(channel)
-            if not posts:
-                continue
-
-            last_seen = state.get(channel, 0)
-
-            if first_run:
-                new_posts = posts[-2:]
-            else:
-                new_posts = [p for p in posts if p["id"] > last_seen]
-
-            for post in new_posts:
-                send_to_discord(channel, post)
-                last_seen = max(last_seen, post["id"])
-
-            state[channel] = last_seen
         except Exception as e:
-            print(f"Error on {channel}: {e}")
+            print(f"Error fetching {channel}: {e}")
+            continue
+        if not posts:
+            continue
+
+        if channel not in state:
+            new_posts = posts[-FIRST_RUN_POSTS:]
+        else:
+            new_posts = [p for p in posts if p["id"] > state[channel]]
+            new_posts = new_posts[-MAX_NEW_PER_RUN:]
+
+        to_send.extend(new_posts)
+
+        # Mark everything fetched as seen so skipped old posts never come back
+        state[channel] = max(state.get(channel, 0), posts[-1]["id"])
+
+    # Send in true chronological order across all channels
+    to_send.sort(key=lambda p: p["time"] or "")
+
+    failed = {}
+    for post in to_send:
+        if not send_to_discord(post):
+            # Roll back so this post is retried on the next run
+            ch = post["channel"]
+            failed[ch] = min(failed.get(ch, post["id"] - 1), post["id"] - 1)
+
+    for ch, last_ok in failed.items():
+        state[ch] = min(state[ch], last_ok)
 
     save_state(state)
+    print(f"Sent {len(to_send) - len(failed)} post(s).")
 
 
 if __name__ == "__main__":
