@@ -37,6 +37,11 @@ MAX_NEW_PER_RUN = 10     # safety cap per channel per run (newest are kept)
 MAX_TEXT = 3500          # Discord embed description limit is 4096
 SEND_DELAY = 1.5         # seconds between Discord messages
 
+# Health check: warn in Discord if nothing has been delivered for this long
+SILENCE_ALERT_HOURS = 24
+ALERT_COOLDOWN_HOURS = 24   # don't repeat the warning more often than this
+META_KEY = "_meta"          # stored inside seen.json next to the channel IDs
+
 # One colour per channel so you can tell sources apart at a glance
 PALETTE = [
     0xE74C3C, 0x3498DB, 0x2ECC71, 0xF1C40F, 0x9B59B6,
@@ -266,17 +271,87 @@ def send_to_discord(post):
 
 
 # ----------------------------------------------------------------------------
+# HEALTH CHECK
+# ----------------------------------------------------------------------------
+def send_health_alert(hours_silent, fetch_errors):
+    now = int(time.time())
+    if fetch_errors >= len(CHANNELS):
+        cause = (
+            "Every Telegram channel failed to load on this run, so Telegram may be "
+            "blocking the scraper or the network is down."
+        )
+        color = 0xE74C3C
+    elif fetch_errors:
+        cause = (
+            f"{fetch_errors} of {len(CHANNELS)} channels failed to load on this run, "
+            "but the rest loaded fine and just had nothing new."
+        )
+        color = 0xE67E22
+    else:
+        cause = (
+            "All channels loaded fine but none had new posts. "
+            "This is probably just a quiet day, but check if it looks wrong."
+        )
+        color = 0xF1C40F
+
+    payload = {
+        "embeds": [{
+            "title": "⚠️ News feed health check",
+            "description": (
+                f"No new posts have been delivered for about **{int(hours_silent)} hours**.\n\n"
+                f"{cause}\n\n🕒 <t:{now}:f>"
+            ),
+            "color": color,
+            "footer": {"text": "Telegram → Discord bot"},
+        }]
+    }
+    req = urllib.request.Request(
+        WEBHOOK_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=15)
+        return True
+    except Exception as e:
+        print(f"Health alert failed: {e}")
+        return False
+
+
+def check_health(state, sent_count, fetch_errors):
+    now = int(time.time())
+    meta = state.setdefault(META_KEY, {})
+
+    # First time ever: start the clock instead of alerting immediately
+    meta.setdefault("last_sent", now)
+    meta.setdefault("last_alert", 0)
+
+    if sent_count > 0:
+        meta["last_sent"] = now
+        return
+
+    hours_silent = (now - meta["last_sent"]) / 3600
+    hours_since_alert = (now - meta["last_alert"]) / 3600
+
+    if hours_silent >= SILENCE_ALERT_HOURS and hours_since_alert >= ALERT_COOLDOWN_HOURS:
+        if send_health_alert(hours_silent, fetch_errors):
+            meta["last_alert"] = now
+
+
+# ----------------------------------------------------------------------------
 # MAIN
 # ----------------------------------------------------------------------------
 def main():
     state = load_state()
     to_send = []
+    fetch_errors = 0
 
     for channel in CHANNELS:
         try:
             posts = fetch_channel(channel)
         except Exception as e:
             print(f"Error fetching {channel}: {e}")
+            fetch_errors += 1
             continue
         if not posts:
             continue
@@ -305,8 +380,11 @@ def main():
     for ch, last_ok in failed.items():
         state[ch] = min(state[ch], last_ok)
 
+    sent_count = len(to_send) - len(failed)
+    check_health(state, sent_count, fetch_errors)
+
     save_state(state)
-    print(f"Sent {len(to_send) - len(failed)} post(s).")
+    print(f"Sent {sent_count} post(s). Fetch errors: {fetch_errors}.")
 
 
 if __name__ == "__main__":
