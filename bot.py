@@ -34,8 +34,8 @@ STATE_FILE = "seen.json"
 
 FIRST_RUN_POSTS = 2      # posts sent per channel the first time it is seen
 MAX_NEW_PER_RUN = 10     # safety cap per channel per run (newest are kept)
-MAX_TEXT = 3500          # Discord embed description limit is 4096
-SEND_DELAY = 1.5         # seconds between Discord messages
+MAX_TEXT = 4096          # Discord embed description limit is 4096
+SEND_DELAY = 2         # seconds between Discord messages
 
 # Health check: warn in Discord if nothing has been delivered for this long
 SILENCE_ALERT_HOURS = 24
@@ -207,6 +207,14 @@ def build_payload(post):
     if post["forwarded"]:
         body = f"↪️ *{post['forwarded']}*\n\n{body}"
 
+    # Videos as tidy masked links inside the card (no raw URL clutter)
+    if post["videos"]:
+        links = [
+            f"[▶️ Watch video{'' if len(post['videos']) == 1 else ' ' + str(i)}]({v})"
+            for i, v in enumerate(post["videos"][:3], 1)
+        ]
+        body = f"{body}\n\n{'  ·  '.join(links)}"
+
     # Footer line inside the description: local-time rendering by Discord
     meta = []
     if ts:
@@ -237,10 +245,7 @@ def build_payload(post):
         for img in post["images"][1:4]:
             embeds.append({"url": post["link"], "image": {"url": img}})
 
-    # Video links in content so Discord renders an inline player
-    content = "\n".join(post["videos"][:2]) if post["videos"] else ""
-
-    return {"content": content, "embeds": embeds}
+    return {"content": "", "embeds": embeds}
 
 
 def send_to_discord(post):
