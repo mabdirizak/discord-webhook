@@ -2,13 +2,14 @@ name: Telegram to Discord News
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # GitHub may still delay this; see notes
-  workflow_dispatch:          # manual "Run workflow" button
+    - cron: "17 * * * *"   # hourly backup only; Cloudflare is the main trigger
+  workflow_dispatch:        # Cloudflare (and the manual button) use this
 
 permissions:
   contents: write
+  actions: read
 
-# Never let two runs overlap (prevents duplicate posts and git push conflicts)
+# Never let two runs overlap
 concurrency:
   group: tg-sync
   cancel-in-progress: false
@@ -18,21 +19,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # Backup run only: skip if Cloudflare already triggered a run recently
+      - name: Skip if Cloudflare ran recently
+        id: guard
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d '45 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+          count=$(gh run list --repo "${{ github.repository }}" \
+            --workflow "${{ github.workflow }}" \
+            --event workflow_dispatch \
+            --created ">=$since" \
+            --json databaseId --jq 'length')
+          echo "Recent Cloudflare/manual runs: $count"
+          if [ "$count" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Cloudflare is working, skipping backup run."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.11"
 
       - name: Install dependencies
+        if: steps.guard.outputs.skip != 'true'
         run: pip install beautifulsoup4
 
       - name: Run news sync
+        if: steps.guard.outputs.skip != 'true'
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python bot.py
 
       - name: Save seen post IDs
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name "github-actions"
           git config user.email "actions@github.com"
