@@ -1,3 +1,4 @@
+from urllib.parse import quote
 import json
 import os
 import re
@@ -30,6 +31,9 @@ CHANNELS = [
 ]
 
 WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
+VIDEO_WORKER_URL = os.environ.get(
+    "VIDEO_WORKER_URL", ""
+).rstrip("/")
 STATE_FILE = "seen.json"
 
 FIRST_RUN_POSTS = 3      # posts sent per channel the first time it is seen
@@ -256,19 +260,43 @@ def browser_link(link):
     return link.replace("https://t.me/", "https://t.me/s/", 1)
 
 
+
 def video_lines(videos):
     lines = []
     shown = videos[:MAX_VIDEOS]
+
     for i, v in enumerate(shown, 1):
         label = f"Video {i}" if len(videos) > 1 else "Video"
         web = browser_link(v["link"])
-        if v["src"]:
-            lines.append(f"▶️ **{label}** · [Play]({v['src']}) · [Telegram page]({web})")
+
+        if v["src"] and VIDEO_WORKER_URL:
+            player = (
+                f"{VIDEO_WORKER_URL}/watch"
+                f"?src={quote(v['src'], safe='')}"
+            )
+            lines.append(
+                f"▶️ **{label}** · [▶ Play Video]({player}) "
+                f"· [Telegram page]({web})"
+            )
+
+        elif v["src"]:
+            lines.append(
+                f"▶️ **{label}** · [Direct video]({v['src']}) "
+                f"· [Telegram page]({web})"
+            )
+
         else:
-            lines.append(f"▶️ **{label}** · [Watch in browser]({web})")
+            lines.append(
+                f"▶️ **{label}** · [Watch in browser]({web})"
+            )
+
     if len(videos) > len(shown):
-        lines.append(f"*+{len(videos) - len(shown)} more videos on Telegram*")
+        lines.append(
+            f"*+{len(videos) - len(shown)} more videos on Telegram*"
+        )
+
     return lines
+
 
 
 def gallery_embeds(link, images, color, first=None, group_offset=0):
