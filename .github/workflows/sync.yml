@@ -52,7 +52,7 @@ jobs:
 
       - name: Run news sync
         if: steps.guard.outputs.skip != 'true'
-         env:
+        env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           VIDEO_WORKER_URL: ${{ vars.VIDEO_WORKER_URL }}
         run: python bot.py
