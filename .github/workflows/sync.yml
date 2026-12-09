@@ -2,21 +2,28 @@ name: Telegram to Discord News
 
 on:
   schedule:
-    - cron: "*/20 * * * *" # Runs automatically every 20 minutes
-  workflow_dispatch: # Lets you tap "Run workflow" manually anytime
+    - cron: "*/10 * * * *"   # GitHub may still delay this; see notes
+  workflow_dispatch:          # manual "Run workflow" button
 
 permissions:
   contents: write
 
+# Never let two runs overlap (prevents duplicate posts and git push conflicts)
+concurrency:
+  group: tg-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
 
       - name: Install dependencies
         run: pip install beautifulsoup4
@@ -31,5 +38,10 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add seen.json
-          git diff --staged --quiet || git commit -m "Update seen posts"
-          git push
+          if git diff --staged --quiet; then
+            echo "No changes to save."
+          else
+            git commit -m "Update seen posts"
+            git pull --rebase
+            git push
+          fi
